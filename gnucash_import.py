@@ -122,6 +122,81 @@ def normalize_spar_purchase(purchase):
     }
 
 
+def normalize_auchan_receipt(receipt):
+    """Восстанавливает все товарные позиции АШАНа из raw.order_details.products.
+
+    API может вернуть товар без name в нормализованном списке items,
+    хотя его стоимость уже включена в amountPromo. Сырой список products
+    является источником полной суммы и содержит code/value/quantity.
+    """
+    if not isinstance(receipt, dict):
+        raise ValueError("Запись чека АШАН имеет неверный формат.")
+
+    raw = receipt.get("raw")
+    order_details = raw.get("order_details") if isinstance(raw, dict) else None
+    products = order_details.get("products") if isinstance(order_details, dict) else None
+    if not isinstance(products, list) or not products:
+        # Совместимость со старыми экспортами, в которых raw.products нет.
+        return receipt
+
+    items = []
+    for index, product in enumerate(products, 1):
+        if not isinstance(product, dict):
+            raise ValueError(f"Чек {receipt.get('checkNum', '')}: товар #{index} имеет неверный формат.")
+
+        code = str(product.get("code") or "").strip()
+        name = str(product.get("name") or "").strip()
+        if not name:
+            # Auchan иногда не возвращает имя, но код товара остаётся.
+            # Для явно распознаваемого хлеба сохраняем категорию; прочие
+            # позиции не угадываем — оставляем код для ручного сопоставления.
+            if re.search(r"(?:hleb|bread)", code, flags=re.I):
+                name = f"Хлеб (артикул {code})"
+            elif code:
+                name = f"Товар без названия (артикул {code})"
+            else:
+                name = f"Товар без названия #{index}"
+
+        try:
+            quantity = Decimal(str(product.get("quantity", 1)))
+            if product.get("value") not in (None, ""):
+                line_total = Decimal(str(product["value"]))
+            elif product.get("price_per_one") not in (None, ""):
+                line_total = Decimal(str(product["price_per_one"])) * quantity
+            else:
+                raise ValueError("нет value или price_per_one")
+        except Exception as exc:
+            raise ValueError(
+                f"Чек {receipt.get('checkNum', '')}: у товара {name} "
+                "некорректная стоимость или количество."
+            ) from exc
+
+        if (not quantity.is_finite() or quantity <= 0
+                or not line_total.is_finite() or line_total < 0):
+            raise ValueError(
+                f"Чек {receipt.get('checkNum', '')}: у товара {name} "
+                "стоимость и количество должны быть корректными неотрицательными числами."
+            )
+
+        line_total = line_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        unit_price = product.get("price_per_one")
+        if unit_price in (None, ""):
+            unit_price = line_total / quantity
+
+        items.append({
+            "name": name,
+            "quantity": str(quantity),
+            "pricePromo": str(line_total),
+            "priceRegular": str(unit_price),
+            "measure": product.get("measure"),
+            "article": code or None,
+        })
+
+    normalized = dict(receipt)
+    normalized["items"] = items
+    return normalized
+
+
 def load_receipts(path):
     text = Path(path).read_text(encoding="utf-8-sig").strip()
     if not text:
@@ -152,7 +227,7 @@ def load_receipts(path):
     if isinstance(data, dict):
         auchan_receipts = data.get("receipts")
         if data.get("source") == "AUCHAN" and isinstance(auchan_receipts, list):
-            return auchan_receipts
+            return [normalize_auchan_receipt(item) for item in auchan_receipts]
         purchases = data.get("purchases")
         if not isinstance(purchases, list):
             raise ValueError("В JSON отсутствует массив purchases или receipts.")
