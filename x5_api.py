@@ -6,6 +6,8 @@ import json
 import csv
 import argparse
 import datetime
+import random
+import time
 from pathlib import Path
 
 import requests
@@ -278,19 +280,11 @@ def get_cookie(cookie_file):
 # HTTP
 # ---------------------------------------------------------
 
-def fetch_raw(session, date_from, date_to, page=None):
-    """
-    Получает историю покупок.
+def fetch_raw(session, date_from, date_to, page=None, max_attempts=5):
+    """Получает страницу истории с ограниченными повторными попытками.
 
-    Первая страница:
-        from=...
-        to=...
-        type=receipts
-        codeTc=D,S,VK,SL,VP
-        isNewData=true
-
-    Следующие страницы:
-        page=2, page=3...
+    Повторяем только временные сетевые ошибки и ответы HTTP 408/429/5xx.
+    Ошибки авторизации и остальные клиентские ошибки повторять бессмысленно.
     """
 
     data = {
@@ -305,42 +299,82 @@ def fetch_raw(session, date_from, date_to, page=None):
     else:
         data["page"] = str(page)
 
-    response = session.post(
-        BASE_URL,
-        data=data,
-        headers={
-            "Content-Type":
-                "application/x-www-form-urlencoded;charset=UTF-8"
-        },
-        timeout=40,
+    retryable_statuses = {408, 429, 500, 502, 503, 504}
+    last_error = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = session.post(
+                BASE_URL,
+                data=data,
+                headers={
+                    "Content-Type":
+                        "application/x-www-form-urlencoded;charset=UTF-8"
+                },
+                timeout=(15, 40),
+            )
+
+            if response.status_code in (401, 403):
+                raise RuntimeError(
+                    f"Ошибка авторизации: HTTP {response.status_code}. "
+                    "Обнови cookies.json."
+                )
+
+            if response.url and "login" in response.url.lower():
+                raise RuntimeError(
+                    "Сайт перенаправил на страницу авторизации. "
+                    "Обнови cookies.json."
+                )
+
+            if response.status_code in retryable_statuses:
+                if attempt < max_attempts:
+                    retry_after = response.headers.get("Retry-After", "")
+                    try:
+                        delay = min(max(float(retry_after), 0), 60)
+                    except (TypeError, ValueError):
+                        delay = min(2 ** (attempt - 1), 30)
+                    delay += random.uniform(0.2, 1.0)
+                    print(
+                        f"Временный ответ HTTP {response.status_code}. "
+                        f"Попытка {attempt}/{max_attempts}; "
+                        f"повтор через {delay:.1f} сек...",
+                        file=sys.stderr,
+                    )
+                    time.sleep(delay)
+                    continue
+
+            response.raise_for_status()
+            raw = response.text.strip()
+
+            if not raw:
+                raise RuntimeError("Сервер вернул пустой ответ.")
+
+            if raw.startswith("<"):
+                raise RuntimeError(
+                    "Вместо данных получен HTML. "
+                    "Возможно, сессия истекла или сервер вернул страницу защиты."
+                )
+
+            return raw
+
+        except (requests.ConnectionError, requests.Timeout) as e:
+            last_error = e
+            if attempt >= max_attempts:
+                break
+
+            delay = min(2 ** (attempt - 1), 30) + random.uniform(0.2, 1.0)
+            print(
+                f"Временная ошибка соединения: {type(e).__name__}: {e}\n"
+                f"Попытка {attempt}/{max_attempts}; "
+                f"повтор через {delay:.1f} сек...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(
+        f"Не удалось получить страницу после {max_attempts} попыток. "
+        f"Последняя ошибка: {last_error or 'HTTP ошибка сервера'}"
     )
-
-    if response.status_code in (401, 403):
-        raise RuntimeError(
-            f"Ошибка авторизации: HTTP {response.status_code}. "
-            "Обнови cookies.json."
-        )
-
-    if response.url and "login" in response.url.lower():
-        raise RuntimeError(
-            "Сайт перенаправил на страницу авторизации. "
-            "Обнови cookies.json."
-        )
-
-    response.raise_for_status()
-
-    raw = response.text.strip()
-
-    if not raw:
-        raise RuntimeError("Сервер вернул пустой ответ.")
-
-    if raw.startswith("<"):
-        raise RuntimeError(
-            "Вместо данных получен HTML. "
-            "Возможно, сессия истекла."
-        )
-
-    return raw
 
 
 # ---------------------------------------------------------
@@ -1059,6 +1093,11 @@ def main():
 
     try:
         for page in range(1, 101):
+            if page > 1:
+                pause = random.uniform(1.5, 3.0)
+                print(f"Пауза перед следующей страницей: {pause:.1f} сек...")
+                time.sleep(pause)
+
             print(f"\nЗагружаю страницу {page}...")
 
             raw = fetch_raw(
