@@ -166,11 +166,21 @@ def get_cookie(cookie_file):
     try:
         data = json.loads(content)
 
-        if isinstance(data, dict):
-            cookies = data.get("Request Cookies")
 
-            if cookies is None:
-                cookies = data.get("cookies")
+             if isinstance(data, dict):
+    # Поддержка разных форматов экспорта cookies.
+    for key in (
+        "Request Cookies",
+        "Куки запроса",
+        "cookies",
+        "Cookies",
+        "requestCookies",
+        "request_cookies",
+    ):
+        if key in data:
+            cookies = data[key]
+            break
+
 
             if cookies is None and data and all(
                 isinstance(v, str) for v in data.values()
