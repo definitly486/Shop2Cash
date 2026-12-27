@@ -133,8 +133,6 @@ def parse_firefox_cookie_text(content):
             cookies[name] = value
 
     return cookies
-
-
 def get_cookie(cookie_file):
     cookie_header = os.environ.get("X5_COOKIE", "").strip()
 
@@ -145,42 +143,33 @@ def get_cookie(cookie_file):
     path = Path(cookie_file)
 
     if not path.exists():
-        raise ValueError(
-            f"Файл {cookie_file} не найден."
-        )
+        raise ValueError(f"Файл {cookie_file} не найден.")
 
     try:
         content = path.read_text(encoding="utf-8-sig").strip()
     except OSError as e:
-        raise ValueError(
-            f"Не удалось прочитать {cookie_file}: {e}"
-        )
+        raise ValueError(f"Не удалось прочитать {cookie_file}: {e}")
 
     if not content:
-        raise ValueError(
-            f"Файл {cookie_file} не содержит куки (файл пуст)."
-        )
+        raise ValueError(f"Файл {cookie_file} пуст.")
 
     cookies = None
 
     try:
         data = json.loads(content)
 
-
-             if isinstance(data, dict):
-    # Поддержка разных форматов экспорта cookies.
-    for key in (
-        "Request Cookies",
-        "Куки запроса",
-        "cookies",
-        "Cookies",
-        "requestCookies",
-        "request_cookies",
-    ):
-        if key in data:
-            cookies = data[key]
-            break
-
+        if isinstance(data, dict):
+            for key in (
+                "Request Cookies",
+                "Куки запроса",
+                "cookies",
+                "Cookies",
+                "requestCookies",
+                "request_cookies",
+            ):
+                if key in data:
+                    cookies = data[key]
+                    break
 
             if cookies is None and data and all(
                 isinstance(v, str) for v in data.values()
@@ -191,24 +180,24 @@ def get_cookie(cookie_file):
             cookies = data
 
     except json.JSONDecodeError:
-        # Помимо JSON поддерживаем прямую вставку таблицы Firefox.
         cookies = parse_firefox_cookie_text(content)
+
+    if isinstance(cookies, dict):
+        for key in ("cookies", "Cookies", "Куки"):
+            if isinstance(cookies.get(key), (dict, list)):
+                cookies = cookies[key]
+                break
 
     pairs = []
     cookie_rows = []
 
     if isinstance(cookies, dict):
         for name, value in cookies.items():
-            valid = (
-                bool(name)
-                and value is not None
-                and bool(str(value).strip())
-            )
+            if isinstance(value, dict):
+                value = value.get("value")
 
-            cookie_rows.append([
-                name,
-                "Есть" if valid else "Пусто"
-            ])
+            valid = bool(name) and value is not None and bool(str(value).strip())
+            cookie_rows.append([name, "Есть" if valid else "Пусто"])
 
             if valid:
                 pairs.append(f"{name}={value}")
@@ -220,75 +209,41 @@ def get_cookie(cookie_file):
 
             name = item.get("name")
             value = item.get("value")
+            valid = bool(name) and value is not None and bool(str(value).strip())
 
-            valid = (
-                bool(name)
-                and value is not None
-                and bool(str(value).strip())
-            )
-
-            cookie_rows.append([
-                name or "Без имени",
-                "Есть" if valid else "Пусто"
-            ])
+            cookie_rows.append([name or "Без имени", "Есть" if valid else "Пусто"])
 
             if valid:
                 pairs.append(f"{name}={value}")
 
     if cookie_rows:
-        print("\nCookies из файла:")
-
-        print_table(
-            ["Имя cookie", "Состояние"],
-            cookie_rows
-        )
+        print("\\nCookies из файла:")
+        print_table(["Имя cookie", "Состояние"], cookie_rows)
     else:
-        print("\nВ файле не обнаружены cookies.")
+        print("\\nВ файле не обнаружены cookies.")
 
     cookie_header = "; ".join(pairs)
 
     if not cookie_header:
         raise ValueError(
-            f"Файл {cookie_file} не содержит распознаваемых cookies. "
-            "Поддерживаются JSON и скопированный из Firefox формат "
-            "'имя<TAB>значение'."
+            f"Файл {cookie_file} не содержит распознаваемых cookies."
         )
 
-    # requests/urllib3 передают HTTP-заголовки в latin-1.
-    # Cookie должны содержать корректные ASCII-значения; не пытаемся
-    # молча перекодировать или исправлять повреждённые токены.
     for pair in pairs:
         name, value = pair.split("=", 1)
+
         try:
             value.encode("latin-1")
-        except UnicodeEncodeError as e:
-            character = value[e.start]
-            raise ValueError(
-                f"Cookie '{name}' содержит символ, который нельзя "
-                f"передать в HTTP-заголовке (U+{ord(character):04X}). "
-                "Возможно, значение было сокращено при копировании. "
-                "Скопируй полное значение cookie из Firefox заново; "
-                "не используй многоточие вместо части токена."
-            )
+        except UnicodeEncodeError:
+            raise ValueError(f"Cookie '{name}' содержит недопустимые символы.")
 
-        if any(ord(character) > 127 for character in value):
-            character = next(
-                character for character in value if ord(character) > 127
-            )
-            raise ValueError(
-                f"Cookie '{name}' содержит не-ASCII символ "
-                f"(U+{ord(character):04X}). "
-                "Проверь, что значение скопировано полностью и без "
-                "многоточий или посторонних символов."
-            )
+        if any(ord(c) > 127 for c in value):
+            raise ValueError(f"Cookie '{name}' содержит не-ASCII символы.")
 
-    print(f"\nЗагружено cookies: {len(pairs)}")
-
+    print(f"\\nЗагружено cookies: {len(pairs)}")
     return cookie_header
 
-# ---------------------------------------------------------
-# HTTP
-# ---------------------------------------------------------
+
 
 def fetch_raw(session, date_from, date_to, page=None, max_attempts=5):
     """Получает страницу истории с ограниченными повторными попытками.
